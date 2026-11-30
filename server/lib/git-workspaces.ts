@@ -1,7 +1,9 @@
 import { execFile } from 'node:child_process';
-import { mkdir, mkdtemp, stat, realpath, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, stat, realpath, rm, lstat, readdir, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
+import { qualityJson } from './github-quality';
 
 const GIT_TIMEOUT_MS = 120_000;
 const GIT_OUTPUT_LIMIT = 4 * 1024 * 1024;
@@ -40,7 +42,7 @@ export class GitWorkspaceError extends Error {
 export interface TaskWorktreeCleanup {
   removed: boolean;
   branchName: string | null;
-  reason: 'removed' | 'missing' | 'dirty';
+  reason: 'removed' | 'missing' | 'dirty' | 'ignored' | 'in_use' | 'unmerged' | 'unmanaged';
 }
 
 /**
@@ -148,36 +150,128 @@ export function taskWorktreeBranch(taskKey: string, taskId: string) {
   return `codex/${`${key}-${id}`.slice(0, 180)}`;
 }
 
-/**
- * Removes a completed task's clean worktree while deliberately retaining the
- * local branch as a recovery point. Dirty trees are never force-removed.
- */
+/** Fetch the integration branch once per repository and sweep. A failed fetch
+ * must never fall back to an old tracking ref. */
+export async function fetchCleanupTarget(repo: string, signal?: AbortSignal) {
+  await runGit(['fetch', '--quiet', '--no-tags', '--no-recurse-submodules', 'origin',
+    '+refs/heads/master:refs/remotes/origin/master'], repo, signal);
+  return (await runGit(['rev-parse', '--verify', 'refs/remotes/origin/master^{commit}'], repo, signal)).trim();
+}
+
+export interface CleanupEligibility {
+  requirePullRequest: boolean;
+  orphan?: boolean;
+}
+
+const exec = promisify(execFile);
+const generatedDirectories = new Set(['node_modules', '.nuxt', '.output']);
+
+async function hasLocalFiles(tree: string, main: string, signal?: AbortSignal): Promise<'dirty' | 'ignored' | null> {
+  const status = await runGit(['-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false',
+    '-c', 'core.fileMode=true', 'status', '--porcelain=v1', '-z',
+    '--untracked-files=all', '--ignore-submodules=none'], tree, signal);
+  if (status) return 'dirty';
+
+  // Git status can hide changes to assume-unchanged and sparse index entries.
+  const tracked = await runGit(['ls-files', '-v', '-z'], tree, signal);
+  if (tracked.split('\0').some(entry => /^[a-zS] /.test(entry))) return 'dirty';
+
+  const ignored = await runGit(['ls-files', '--others', '--ignored', '--exclude-standard',
+    '--directory', '--no-empty-directory', '-z'], tree, signal);
+  for (const entry of ignored.split('\0').filter(Boolean)) {
+    const relative = entry.replace(/\/$/, '');
+    if (!generatedDirectories.has(path.basename(relative))) return 'ignored';
+    const local = path.join(tree, relative);
+    const original = path.join(main, relative);
+    if (!await pathExists(original)) return 'ignored';
+    const source = await realpath(original);
+    if (source === tree || source.startsWith(tree + path.sep) || !(await stat(source)).isDirectory()) return 'ignored';
+    const info = await lstat(local);
+    if (info.isSymbolicLink() && await realpath(local) === source) continue;
+    if (!info.isDirectory() || source !== original) return 'ignored';
+    // Dry-run a checksum comparison including symlinks, permissions, ACLs and
+    // extended attributes. An unsupported option or an unreadable file defers cleanup.
+    try {
+      const diff = await exec('rsync', ['--archive', '--hard-links', '--acls', '--xattrs', '--checksum',
+        '--dry-run', '--itemize-changes', '--no-times', '--delete', '--', local + '/', original + '/'],
+      { signal, timeout: 30_000, maxBuffer: GIT_OUTPUT_LIMIT });
+      if (diff.stdout || diff.stderr) return 'ignored';
+    } catch { return 'ignored'; }
+  }
+  return null;
+}
+
+async function checkoutInUse(tree: string, main: string, signal?: AbortSignal) {
+  if (process.platform === 'linux') {
+    const mounts = await readFile('/proc/self/mountinfo', 'utf8');
+    if (mounts.split('\n').some(line => {
+      const mount = line.split(' ')[4]?.replace(/\\([0-7]{3})/g, (_, octal: string) => String.fromCharCode(parseInt(octal, 8)));
+      return mount === tree || mount?.startsWith(tree + path.sep);
+    })) return true;
+  }
+  const opened = await exec('lsof', ['-nP', '-w', '-F0fn'], {
+    cwd: main, signal, maxBuffer: 32 * 1024 * 1024, timeout: 20_000,
+  });
+  return !opened.stdout.includes('\0n') || opened.stdout.split('\0').some(field => field === 'n' + tree || field.startsWith('n' + tree + path.sep));
+}
+
+async function verifiedMerge(tree: TaskWorktree, target: string, requirePr: boolean, signal?: AbortSignal) {
+  const isIntegrated = (revision: string) =>
+    gitSucceeds(['merge-base', '--is-ancestor', revision, target], tree.gitRoot, signal);
+  if (!requirePr && await isIntegrated(tree.revision)) return true;
+  const prs = await qualityJson<Array<{ state: string; baseRefName: string; headRefOid: string; headRefName: string; mergeCommit?: { oid: string } }>>(
+    ['pr', 'list', '--state', 'merged', '--base', 'master', '--head', tree.branchName, '--limit', '20',
+      '--json', 'state,baseRefName,headRefOid,headRefName,mergeCommit'], tree.gitRoot);
+  if (!Array.isArray(prs)) return false;
+  for (const pr of prs) {
+    if (pr.state === 'MERGED' && pr.baseRefName === 'master' && pr.headRefName === tree.branchName && pr.headRefOid === tree.revision && pr.mergeCommit &&
+        /^[0-9a-f]{40}$/.test(pr.mergeCommit.oid) && await isIntegrated(pr.mergeCommit.oid)) return true;
+  }
+  return false;
+}
+
 export async function removeTaskWorktree(input: {
   projectPath: string;
   worktreePath: string;
+  eligibility: () => CleanupEligibility | null;
+  target?: typeof fetchCleanupTarget;
   signal?: AbortSignal;
 }): Promise<TaskWorktreeCleanup> {
-  let repository: Awaited<ReturnType<typeof resolveRepository>>;
-  try {
-    repository = await resolveRepository(input.projectPath, input.signal);
-  } catch (error) {
-    throw taskWorktreeCleanupError('The project folder is not a readable Git working tree.', error);
-  }
-
   const worktreeRoot = path.resolve(input.worktreePath);
+  const defer = (reason: TaskWorktreeCleanup['reason'], branchName: string | null = null) => ({ removed: false, branchName, reason });
+  if (!await pathExists(worktreeRoot)) return defer('missing');
+  const repository = await resolveRepository(input.projectPath, input.signal);
   return withRepositoryLock(repository.gitRoot, async () => {
-    if (!await pathExists(worktreeRoot)) {
-      return { removed: false, branchName: null, reason: 'missing' };
-    }
+    if (!await pathExists(worktreeRoot)) return defer('missing');
+    const eligible = input.eligibility();
+    if (!eligible) return defer('in_use');
     try {
-      const worktree = await validateExistingTaskWorktree(repository, worktreeRoot, input.signal);
-      const dirty = Boolean((await runGit(['status', '--porcelain'], worktreeRoot, input.signal)).trim());
-      if (dirty) {
-        return { removed: false, branchName: worktree.branchName, reason: 'dirty' };
+      // A nested directory, symlink or a standalone clone must never be removed.
+      if (await realpath(worktreeRoot) !== worktreeRoot || !(await lstat(path.join(worktreeRoot, '.git'))).isFile()) return defer('unmanaged');
+      const tree = await validateExistingTaskWorktree(repository, worktreeRoot, input.signal);
+      const branch = tree.branchName;
+      const gitDir = (await runGit(['rev-parse', '--absolute-git-dir'], worktreeRoot, input.signal)).trim();
+      if (!branch.startsWith('codex/') || (await realpath((await readFile(path.join(gitDir, 'gitdir'), 'utf8')).trim())) !== path.join(worktreeRoot, '.git')) return defer('unmanaged', branch);
+      if (eligible.orphan) {
+        const owner = path.basename(path.dirname(worktreeRoot));
+        const suffixes = [owner.replaceAll('-', '').slice(0, 12), owner.slice(0, 8)];
+        if (!suffixes.some(suffix => branch.endsWith('-' + suffix))) return defer('unmanaged', branch);
       }
-      await runGit(['worktree', 'remove', worktreeRoot], repository.gitRoot, input.signal);
-      await runGit(['worktree', 'prune'], repository.gitRoot, input.signal);
-      return { removed: true, branchName: worktree.branchName, reason: 'removed' };
+      const markers = await readdir(gitDir);
+      if (markers.some(name => ['locked', 'index.lock', 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD',
+        'rebase-merge', 'rebase-apply', 'BISECT_START', 'sequencer'].includes(name))) return defer('in_use', branch);
+
+      const target = await (input.target ?? fetchCleanupTarget)(repository.gitRoot, input.signal);
+      if (!await verifiedMerge(tree, target, eligible.requirePullRequest, input.signal)) return defer('unmerged', branch);
+      if (await checkoutInUse(worktreeRoot, repository.gitRoot, input.signal)) return defer('in_use', branch);
+      const local = await hasLocalFiles(worktreeRoot, repository.gitRoot, input.signal);
+      if (local) return defer(local, branch);
+      const head = (await runGit(['rev-parse', 'HEAD', '--symbolic-full-name', 'HEAD'], worktreeRoot, input.signal)).trim();
+      const final = input.eligibility();
+      if (head !== tree.revision + '\nrefs/heads/' + branch || !final ||
+          final.requirePullRequest !== eligible.requirePullRequest || final.orphan !== eligible.orphan) return defer('in_use', branch);
+      await runGit(['worktree', 'remove', '--', worktreeRoot], repository.gitRoot, input.signal);
+      return { removed: true, branchName: branch, reason: 'removed' };
     } catch (error) {
       throw taskWorktreeCleanupError('Could not remove the completed task worktree.', error);
     }

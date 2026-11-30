@@ -1,3 +1,4 @@
+import { startWorktreeCleanup } from '../lib/worktree-cleanup';
 import { ensureDatabase } from '../lib/db';
 import { startLocalTaskDispatcher } from '../lib/local-dispatcher';
 import { startRefinementWorker } from '../lib/refinement-worker';
@@ -15,6 +16,7 @@ export default defineNitroPlugin((nitroApp) => {
   const projectChat = startProjectChatRuntime();
   const e2eDispatcher = startE2eRunDispatcher();
   const backupScheduler = startBackupScheduler();
+  const worktreeCleanup = startWorktreeCleanup();
   nitroApp.hooks.hook('close', async () => {
     stopWikiCollaboration();
     await Promise.all([
@@ -23,6 +25,7 @@ export default defineNitroPlugin((nitroApp) => {
       projectChat.stop(),
       e2eDispatcher.stop(),
       backupScheduler.stop(),
+      worktreeCleanup.stop(),
     ]);
   });
 });

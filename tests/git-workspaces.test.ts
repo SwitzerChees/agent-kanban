@@ -1,8 +1,9 @@
-import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterAll, describe, expect, test } from 'vitest';
+import { afterAll, describe, expect, test, vi } from 'vitest';
 import {
   prepareTaskWorktree,
   removeTaskWorktree,
@@ -10,7 +11,9 @@ import {
   taskWorktreeBranch,
 } from '../server/lib/git-workspaces';
 
-const testRoot = mkdtempSync(path.join(tmpdir(), 'agent-kanban-git-workspaces-'));
+import * as github from '../server/lib/github-quality';
+
+const testRoot = realpathSync(mkdtempSync(path.join(tmpdir(), 'agent-kanban-git-workspaces-')));
 
 afterAll(() => {
   rmSync(testRoot, { recursive: true, force: true });
@@ -94,14 +97,20 @@ describe('Git workspace isolation', () => {
     await expect(removeTaskWorktree({
       projectPath: repository.main,
       worktreePath: firstPath,
+      eligibility: () => ({ requirePullRequest: false }),
     })).resolves.toMatchObject({ removed: false, reason: 'dirty' });
     expect(existsSync(firstPath)).toBe(true);
 
     git(first.worktreeRoot, ['add', 'task-one.txt']);
     git(first.worktreeRoot, ['commit', '-m', 'finish task one']);
     await expect(removeTaskWorktree({
+      projectPath: repository.main, worktreePath: firstPath, eligibility: () => ({ requirePullRequest: false }),
+    })).resolves.toMatchObject({ reason: 'unmerged' });
+    git(first.worktreeRoot, ['push', 'origin', 'HEAD:refs/heads/master']);
+    await expect(removeTaskWorktree({
       projectPath: repository.main,
       worktreePath: firstPath,
+      eligibility: () => ({ requirePullRequest: false }),
     })).resolves.toMatchObject({
       removed: true,
       branchName: 'codex/proj-1-follow-up-fix',
@@ -109,6 +118,83 @@ describe('Git workspace isolation', () => {
     });
     expect(existsSync(firstPath)).toBe(false);
   });
+  test('keeps important ignored and modified files, and deletes only a verified duplicate build', async () => {
+    const repository = createRepository('ignored');
+    commitAndPush(repository.seed, '.gitignore', '.env\n.output/\n.data/\nnode_modules/\n', 'ignore local state');
+    const tree = path.join(repository.root, 'tree');
+    await prepareTaskWorktree({ projectPath: repository.main, worktreePath: tree, taskId: 'one', taskKey: 'TASK-1' });
+    const cleanup = () => removeTaskWorktree({ projectPath: repository.main, worktreePath: tree, eligibility: () => ({ requirePullRequest: false }) });
+    for (const name of ['.env', '.data/local.sqlite', '.output/server/notes.txt']) {
+      mkdirSync(path.dirname(path.join(tree, name)), { recursive: true });
+      writeFileSync(path.join(tree, name), 'important');
+      await expect(cleanup()).resolves.toMatchObject({ reason: 'ignored', removed: false });
+      expect(readFileSync(path.join(tree, name), 'utf8')).toBe('important');
+      rmSync(path.join(tree, name));
+    }
+    writeFileSync(path.join(tree, 'README.md'), 'private change');
+    git(tree, ['update-index', '--assume-unchanged', 'README.md']);
+    await expect(cleanup()).resolves.toMatchObject({ reason: 'dirty' });
+    git(tree, ['update-index', '--no-assume-unchanged', 'README.md']);
+    git(tree, ['restore', 'README.md']);
+    for (const dir of [tree, repository.main]) {
+      mkdirSync(path.join(dir, '.output/server'), { recursive: true });
+      writeFileSync(path.join(dir, '.output/server/build.js'), 'build');
+    }
+    await expect(cleanup()).resolves.toMatchObject({ removed: true });
+    expect(readFileSync(path.join(repository.main, '.output/server/build.js'), 'utf8')).toBe('build');
+  });
+
+  test('rechecks eligibility under the repository lock before removal and honours Git locks', async () => {
+    const repo = createRepository('in-use');
+    const tree = path.join(repo.root, 'tree');
+    await prepareTaskWorktree({ projectPath: repo.main, worktreePath: tree, taskId: 'two', taskKey: 'TASK-2' });
+    const input = { projectPath: repo.main, worktreePath: tree, eligibility: () => ({ requirePullRequest: false }) };
+    git(repo.main, ['worktree', 'lock', tree]);
+    await expect(removeTaskWorktree(input)).resolves.toMatchObject({ reason: 'in_use' });
+    git(repo.main, ['worktree', 'unlock', tree]);
+    const reader = spawn('sleep', ['30'], { cwd: tree });
+    await once(reader, 'spawn');
+    try {
+      await expect(removeTaskWorktree(input)).resolves.toMatchObject({ reason: 'in_use' });
+    } finally {
+      const stopped = once(reader, 'exit');
+      reader.kill();
+      await stopped;
+    }
+    let checked = false;
+    await expect(removeTaskWorktree({ ...input, eligibility: () => {
+      if (checked) return null;
+      checked = true;
+      return { requirePullRequest: false };
+    } })).resolves.toMatchObject({ reason: 'in_use' });
+    expect(existsSync(tree)).toBe(true);
+  });
+  test('accepts a squash only with the exact merged PR head and a reachable merge commit', async () => {
+    const repo = createRepository('squash');
+    const tree = path.join(repo.root, 'tree');
+    const worktree = await prepareTaskWorktree({ projectPath: repo.main, worktreePath: tree, taskId: 'squash', taskKey: 'TASK-3' });
+    writeFileSync(path.join(tree, 'result'), 'finished');
+    git(tree, ['add', 'result']);
+    git(tree, ['commit', '-m', 'feature']);
+    const head = git(tree, ['rev-parse', 'HEAD']);
+    git(repo.main, ['merge', '--squash', worktree.branchName]);
+    git(repo.main, ['commit', '-m', 'squashed PR']);
+    git(repo.main, ['push', 'origin', 'master']);
+    const merged = git(repo.main, ['rev-parse', 'HEAD']);
+    const pr = { state: 'MERGED', headRefName: worktree.branchName, baseRefName: 'master', headRefOid: head, mergeCommit: { oid: merged } };
+    const query = vi.spyOn(github, 'qualityJson');
+    const input = { projectPath: repo.main, worktreePath: tree, eligibility: () => ({ requirePullRequest: true }) };
+    try {
+      query.mockResolvedValueOnce([{ ...pr, headRefOid: merged }]);
+      await expect(removeTaskWorktree(input)).resolves.toMatchObject({ reason: 'unmerged' });
+      query.mockResolvedValueOnce([{ ...pr, mergeCommit: { oid: head } }]);
+      await expect(removeTaskWorktree(input)).resolves.toMatchObject({ reason: 'unmerged' });
+      query.mockResolvedValueOnce([pr]);
+      await expect(removeTaskWorktree(input)).resolves.toMatchObject({ removed: true });
+      expect(git(repo.main, ['rev-parse', worktree.branchName])).toBe(head);
+    } finally { query.mockRestore(); }
+  });
+
 });
 
 function createRepository(name: string) {

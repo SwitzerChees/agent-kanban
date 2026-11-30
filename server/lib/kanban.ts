@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { and, asc, count, desc, eq, inArray, isNull, max, notInArray, sql } from 'drizzle-orm';
 import { createError } from 'h3';
 import { appDataDir, db, schema } from './db';
+import { cleanupEligibility } from './worktree-cleanup';
 import { removeTaskWorktree } from './git-workspaces';
 import { hashPassword } from './security/password';
 import { activeTaskDescription, publicTaskDescription, type TaskDescriptionSource } from './task-description';
@@ -1667,9 +1668,10 @@ async function cleanupCompletedTaskWorktree(
   userId: string,
 ) {
   try {
+    const worktreePath = appDataDir('worktrees', task.projectId, task.id, 'tree');
     const cleanup = await removeTaskWorktree({
-      projectPath,
-      worktreePath: appDataDir('worktrees', task.projectId, task.id, 'tree'),
+      projectPath, worktreePath,
+      eligibility: () => cleanupEligibility(task.projectId, task.id, worktreePath, new Date().toISOString(), true),
     });
     if (cleanup.reason === 'missing') return;
     logTaskActivity(task.projectId, task.id, userId, cleanup.removed

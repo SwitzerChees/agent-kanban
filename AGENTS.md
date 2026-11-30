@@ -6,9 +6,14 @@
   `.data/worktrees/<project-id>/<task-id>/tree`. New task branches start at the
   current `origin/master`; follow-up runs reuse the same task-owned worktree.
   Never execute an AI task in the main project tree.
-- When a task is moved to Done, remove its worktree if it is clean and retain
-  the local branch as a recovery point. Never force-remove a dirty worktree;
-  defer cleanup and record the reason instead.
+- On Done, and at startup and every six hours, the service checks managed
+  worktrees against a freshly fetched `origin/master`. Periodic cleanup waits
+  at least 24 hours and includes completed tasks, merged reviews, inactive
+  chats and orphaned task directories. Squash merges require the exact merged
+  PR head and a reachable merge commit. Retain local branches, busy or linked
+  worktrees, local changes and ignored files. Shared dependency links and
+  verified duplicate build directories may be removed with the checkout.
+  The service journal reports removals and counts by reason.
 - Use the low-downtime production flow for normal changes: keep the current
   `agent-kanban.service` running, implement and validate in the task-owned
   worktree, integrate the verified commit into a clean `master`, run
