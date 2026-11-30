@@ -1,6 +1,6 @@
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { CLAUDE_TASK_TOOLS, CLAUDE_INSPECTION_TOOLS, claudeArgs, claudeBlocks, claudeResultError, prepareClaudeSession, streamClaudeInput, claudeToolTracker, claudeEnvironment } from './claude';
+import { CLAUDE_TASK_TOOLS, CLAUDE_INSPECTION_TOOLS, claudeArgs, claudeBlocks, claudeResultError, prepareClaudeSession, withClaudeLogin, streamClaudeInput, claudeToolTracker, claudeEnvironment } from './claude';
 import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import type { CodexRuntimeEvent, Issue } from './types';
@@ -307,6 +307,11 @@ export interface RunExternalProcessOptions {
 async function runExternalProcess(options: RunExternalProcessOptions) {
   assertNotAborted(options.signal);
   const executable = harnessExecutable(options.harness);
+  const run = () => spawnExternalProcess(options, executable);
+  return options.harness === 'claude' ? withClaudeLogin(executable, options.signal, run) : run();
+}
+
+async function spawnExternalProcess(options: RunExternalProcessOptions, executable: string) {
   const args = buildExternalArgs(options);
   const claude = options.harness === 'claude';
   const extraEnv = { ...options.runtime?.extraEnv };

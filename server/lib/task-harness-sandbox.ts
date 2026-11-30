@@ -156,9 +156,6 @@ export function buildTaskHarnessRunner(options: TaskHarnessSandboxOptions): Task
     'KillMode=control-group',
     ...taskHarnessResourceProperties(),
   ];
-  if (options.harness === 'claude' && !options.protectAgentCredentials && fs.existsSync(claudeCredentialPath())) {
-    properties.push(`ReadWritePaths=${claudeCredentialPath()}`);
-  }
   if (options.protectAgentCredentials) {
     for (const credentialPath of agentCredentialPaths(hostHome)) {
       if (fs.existsSync(credentialPath)) properties.push(`InaccessiblePaths=${credentialPath}`);

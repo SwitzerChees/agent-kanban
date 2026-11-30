@@ -1,7 +1,6 @@
-import { claudeArgs, claudeTextDelta, claudeToolTracker, claudeResultError, claudeCredentialPath, claudeEnvironment, prepareClaudeSession, CLAUDE_TASK_TOOLS } from './claude';
+import { claudeArgs, claudeTextDelta, claudeToolTracker, claudeResultError, withClaudeLogin, claudeEnvironment, prepareClaudeSession, CLAUDE_TASK_TOOLS } from './claude';
 import { randomUUID } from 'node:crypto';
-import { execFile, spawn } from 'node:child_process';
-import { promisify } from 'node:util';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import { chmod, copyFile, cp, mkdir, readdir, symlink } from 'node:fs/promises';
 import os from 'node:os';
@@ -87,16 +86,18 @@ export async function runProjectChatHarnessTurn(
   options: ProjectChatHarnessTurnOptions,
 ): Promise<ProjectChatHarnessTurnResult> {
   assertNotAborted(options.signal);
-  const session = await prepareSessionDirectories(options.sessionRoot);
 
   const localCodex = path.join(os.homedir(), '.local', 'bin', 'codex');
   const executable = options.harness === 'codex'
     ? process.env.KANBAN_CODEX_EXEC_COMMAND || (fs.existsSync(localCodex) ? localCodex : 'codex')
     : harnessExecutable(options.harness);
-  if (options.harness === 'claude') {
-    await prepareClaudeSession(options.sessionRoot, path.dirname(session.skillDirectory));
-    await refreshClaudeChatLogin(executable, options.signal);
-  }
+  const run = () => runProjectChatProcess(options, executable);
+  return options.harness === 'claude' ? withClaudeLogin(executable, options.signal, run) : run();
+}
+
+async function runProjectChatProcess(options: ProjectChatHarnessTurnOptions, executable: string): Promise<ProjectChatHarnessTurnResult> {
+  const session = await prepareSessionDirectories(options.sessionRoot);
+  if (options.harness === 'claude') await prepareClaudeSession(options.sessionRoot, path.dirname(session.skillDirectory));
   assertNotAborted(options.signal);
   const args = buildProjectChatArgs(options);
   const unitName = `agent-kanban-chat-${safeUnitPart(options.threadId)}-${randomUUID().slice(0, 8)}`;
@@ -200,23 +201,6 @@ export async function runProjectChatHarnessTurn(
     return { text: text.trim(), nativeSessionId };
   } finally {
     options.onUnit?.(null);
-  }
-}
-
-async function refreshClaudeChatLogin(executable: string, signal: AbortSignal) {
-  if (!fs.existsSync(claudeCredentialPath())) return;
-  // The native CLI needs a shared lock beside its credential file to refresh
-  // OAuth. Run only the fixed auth command on the host, outside project and
-  // chat-owned directories. Send the prompt only to the sandboxed process.
-  try {
-    await promisify(execFile)(executable, ['--setting-sources', '', 'auth', 'status', '--json'], {
-      cwd: '/',
-      signal,
-      timeout: 60_000,
-    });
-  } catch (error) {
-    if ((error as { code?: unknown }).code === 1) throw new Error('chat_claude_auth_failed');
-    throw error;
   }
 }
 

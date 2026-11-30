@@ -1,6 +1,8 @@
 import type { Writable } from 'node:stream';
 import type { CodexSteeringBatch } from './codex';
-import { mkdir, symlink } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { mkdir, readFile, symlink } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { DEFAULT_CLAUDE_MODEL, type AgentModel, type TaskReasoningEffort } from '../../shared/agent-runtime';
@@ -8,6 +10,71 @@ import { DEFAULT_CLAUDE_MODEL, type AgentModel, type TaskReasoningEffort } from 
 const hostClaudeDir = () => process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
 const credentialDir = () => process.env.CLAUDE_SECURESTORAGE_CONFIG_DIR || hostClaudeDir();
 export const claudeCredentialPath = () => path.join(credentialDir(), '.credentials.json');
+
+const execFileAsync = promisify(execFile);
+const pendingRefresh = new Map<string, Promise<void>>();
+
+async function oauthExpiry(file: string): Promise<number | null> {
+  let raw: string;
+  try {
+    raw = await readFile(file, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+  let expiry: unknown;
+  try {
+    const oauth = JSON.parse(raw)?.claudeAiOauth;
+    if (!oauth) return null;
+    expiry = oauth.expiresAt;
+  } catch {
+    // JSON parser errors may quote part of the credential file.
+    throw new Error('claude_auth_refresh_failed');
+  }
+  if (typeof expiry !== 'number' || !Number.isFinite(expiry)) throw new Error('claude_auth_refresh_failed');
+  return expiry;
+}
+
+async function refreshIfNeeded(executable: string, file: string) {
+  const expiry = await oauthExpiry(file);
+  if (expiry === null || expiry > Date.now() + 3 * 60_000) return;
+  let pending = pendingRefresh.get(file);
+  if (!pending) {
+    // /usage is a native account query. Unlike auth status, it refreshes an
+    // expired login under the CLI's own credential lock, without inference.
+    pending = (async () => {
+      await execFileAsync(executable, [
+        '--safe-mode', '--tools', '', '--strict-mcp-config', '--setting-sources', '',
+        '--no-session-persistence', '-p', '/usage',
+      ], { cwd: '/', timeout: 60_000 });
+      const updated = await oauthExpiry(file);
+      if (updated === null || updated <= Date.now()) throw new Error('expired');
+    })().catch(() => { throw new Error('claude_auth_refresh_failed'); })
+      .finally(() => { pendingRefresh.delete(file); });
+    pendingRefresh.set(file, pending);
+  }
+  await pending;
+}
+
+// The supervisor owns renewal, including during a long-running turn. Workers
+// see native credential rotations through their read-only directory mount.
+export async function withClaudeLogin<T>(executable: string, signal: AbortSignal, run: () => Promise<T>) {
+  const file = claudeCredentialPath();
+  signal.throwIfAborted();
+  await refreshIfNeeded(executable, file);
+  signal.throwIfAborted();
+  const timer = setInterval(() => {
+    void refreshIfNeeded(executable, file).catch(() => {
+      console.warn('Claude OAuth renewal failed during an active turn');
+    });
+  }, 60_000);
+  timer.unref();
+  try {
+    return await run();
+  } finally {
+    clearInterval(timer);
+  }
+}
 
 export function claudeEnvironment(sessionRoot: string) {
   return {
