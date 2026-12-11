@@ -8375,7 +8375,7 @@ const humanError = (error: unknown) => {
                 :key="selectedTaskId"
                 :task-id="selectedTaskId"
                 :locale="locale"
-                :initial-brief="taskForm.description"
+                :initial-brief="selectedTaskActiveDescription"
               />
             </section>
 
