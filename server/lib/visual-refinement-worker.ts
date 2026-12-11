@@ -258,7 +258,7 @@ export function buildVisualRefinementPrompt(context: RefinementContext, manifest
     context.taskDescription?.trim() || '(no task description)',
     '',
     'Visual goal:',
-    context.brief?.trim() || context.taskDescription?.trim() || context.taskTitle,
+    context.brief?.trim() || 'Use the task context above.',
     '',
     'Requested responsive coverage:',
     requestedViews,

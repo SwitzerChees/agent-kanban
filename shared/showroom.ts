@@ -1,3 +1,5 @@
+export const MAX_TASK_SHOWROOM_BRIEF_LENGTH = 20_000;
+
 export interface ShowroomView { path: string; title: string; category: string; hash: string; size: number }
 export interface ShowroomLibrary {
   project: { id: string; name: string; key: string };

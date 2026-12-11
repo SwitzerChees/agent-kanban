@@ -1,4 +1,4 @@
-import { and, asc, count, desc, eq, gt, inArray, max, or } from 'drizzle-orm';
+import { and, asc, count, desc, eq, gt, inArray, max, sql } from 'drizzle-orm';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { appDataDir, db, schema } from './db';
@@ -40,6 +40,8 @@ import {
 import { queueE2eForTaskTransition } from './e2e-tests';
 import { enqueueTaskCompletionNotification } from './task-completion-notifications';
 import { isMaintenanceMode } from './maintenance';
+
+const dispatchColumns = ['todo', 'in_progress'];
 
 let dispatcher: LocalTaskDispatcher | null = null;
 
@@ -129,7 +131,7 @@ export class LocalTaskDispatcher {
       .where(and(
         eq(schema.tasks.agentEnabled, true),
         eq(schema.tasks.agentStatus, 'queued'),
-        or(eq(schema.columns.key, 'todo'), eq(schema.columns.key, 'in_progress')),
+        inArray(schema.columns.key, dispatchColumns),
       ))
       .orderBy(asc(schema.tasks.projectId), asc(schema.tasks.position), asc(schema.tasks.updatedAt))
       .all();
@@ -233,15 +235,21 @@ export class LocalTaskDispatcher {
         }
         if (!ready || this.stopping) continue;
         const now = new Date().toISOString();
-        const changed = db.update(schema.tasks).set({ agentStatus: 'queued', updatedAt: now })
-          .where(and(eq(schema.tasks.id, task.id), eq(schema.tasks.agentStatus, 'waiting_external'), eq(schema.tasks.agentEnabled, true))).run();
-        if (!changed.changes) continue;
+        // A user can move the task while the workflow probe is in flight.
+        const eligibleColumns = db.select({ id: schema.columns.id }).from(schema.columns)
+          .where(inArray(schema.columns.key, dispatchColumns));
+        const updated = db.update(schema.tasks).set({
+          agentStatus: sql`CASE WHEN ${inArray(schema.tasks.columnId, eligibleColumns)} THEN 'queued' ELSE 'idle' END`,
+          updatedAt: now,
+        }).where(and(eq(schema.tasks.id, task.id), eq(schema.tasks.agentStatus, 'waiting_external'), eq(schema.tasks.agentEnabled, true)))
+          .returning({ agentStatus: schema.tasks.agentStatus }).get();
+        if (!updated) continue;
         db.update(schema.taskAgentRuns).set({
           waitResult: evidence ? JSON.stringify(evidence) : run.waitKind === 'rate_limit' ? run.waitResult : null,
           updatedAt: now,
         })
           .where(eq(schema.taskAgentRuns.id, run.id)).run();
-        logTaskActivity(task.projectId, task.id, null, 'agent_wait_resumed', {
+        logTaskActivity(task.projectId, task.id, null, updated.agentStatus === 'queued' ? 'agent_wait_resumed' : 'agent_wait_parked', {
           runId: run.id, waitKind: run.waitKind, waitCount: run.waitCount,
           source: evidence ? 'github' : 'timer', evidence,
           detectionDelayMs: evidence?.completedAt ? Math.max(0, Date.now() - Date.parse(evidence.completedAt)) : null,

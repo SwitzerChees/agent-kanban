@@ -101,6 +101,19 @@ describe('task Showroom integration', () => {
     }), admin))).rejects.toMatchObject({ statusCode: 409 });
   });
 
+  test('uses the full task description when the optional Showroom brief is omitted', async () => {
+    const description = 'a'.repeat(25_000);
+    const task = await kanban.createTask(projectId, { title: 'Long draft', description }, admin);
+    const input = taskShowroom.taskShowroomRunInput.parse({});
+    const started = taskShowroom.startTaskShowroomRun(task.id, input, admin);
+    expect(started.refinement).toMatchObject({ kind: 'visual', status: 'queued', sourceDescription: description });
+    expect(taskShowroom.taskShowroomRunInput.safeParse({ brief: description }).success).toBe(false);
+
+    const emptyTask = await kanban.createTask(projectId, { title: 'Missing brief' }, admin);
+    expect(() => taskShowroom.startTaskShowroomRun(emptyTask.id, input, admin))
+      .toThrow('showroom_brief_required');
+  });
+
   test('hydrates the task worktree and publishes a generated version without overwriting', async () => {
     const worktree = path.join(root, 'worktree');
     mkdirSync(worktree, { recursive: true });

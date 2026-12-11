@@ -6,6 +6,8 @@ import { z } from 'zod';
 import type { User } from './db/schema';
 import { sqliteDatabase as sql } from './db';
 import { authorizeTaskAccess, logTaskActivity } from './kanban';
+import { MAX_TASK_SHOWROOM_BRIEF_LENGTH } from '../../shared/showroom';
+import { activeTaskDescription } from './task-description';
 import { createTaskRefinement } from './refinements';
 import { listShowroomFeedback, showroomLibrary } from './showroom';
 import { digest, ensureShowroomFolder, readShowroomFiles, showroomCategory, showroomPath } from './showroom-files';
@@ -30,7 +32,7 @@ export const taskShowroomSpecInput = z.object({
   notes: z.string().trim().max(20_000).default(''),
 });
 export const taskShowroomRunInput = z.object({
-  brief: z.string().trim().min(1).max(20_000),
+  brief: z.string().trim().max(MAX_TASK_SHOWROOM_BRIEF_LENGTH).default(''),
   desktop: z.boolean().default(true),
   mobile: z.boolean().default(true),
   states: z.boolean().default(false),
@@ -137,11 +139,14 @@ export function startTaskShowroomRun(taskId: string, input: z.infer<typeof taskS
   const { task, project } = authorize(taskId, user);
   const parsed = taskShowroomRunInput.parse(input);
   if (!parsed.desktop && !parsed.mobile) throw createError({ statusCode: 400, statusMessage: 'showroom_viewport_required' });
+  if (!parsed.brief && !activeTaskDescription(task)?.trim()) {
+    throw createError({ statusCode: 400, statusMessage: 'showroom_brief_required' });
+  }
   const feedback = listShowroomFeedback(project.id, user).filter(row => row.taskId === taskId && row.status !== 'resolved');
   const feedbackBrief = feedback.length
     ? ['Offenes Showroom-Feedback:', ...feedback.map(row => `- ${row.viewPath}: ${row.body}`)]
     : [];
-  const brief = [parsed.brief, ...feedbackBrief].join('\n\n');
+  const brief = [parsed.brief, ...feedbackBrief].filter(Boolean).join('\n\n');
   const refinement = createTaskRefinement(taskId, {
     kind: 'visual', brief, visualSettings: { desktop: parsed.desktop, mobile: parsed.mobile, states: parsed.states },
   }, user);
