@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { MAX_TASK_SHOWROOM_BRIEF_LENGTH } from '../shared/showroom';
 import type { ShowroomFeedback, ShowroomLibrary, ShowroomView, TaskShowroomData, TaskShowroomLink } from '../shared/showroom';
 
 const props = defineProps<{ taskId: string; locale: 'de' | 'en'; initialBrief?: string }>();
@@ -9,7 +10,8 @@ const busy = ref(false);
 const error = ref('');
 const notice = ref('');
 const panel = ref<'create' | 'link' | 'spec' | null>(null);
-const brief = ref(props.initialBrief?.trim() || '');
+const taskBrief = props.initialBrief?.trim() || '';
+const brief = ref(taskBrief.length <= MAX_TASK_SHOWROOM_BRIEF_LENGTH ? taskBrief : '');
 const desktop = ref(true);
 const mobile = ref(true);
 const states = ref(false);
@@ -50,7 +52,8 @@ function errorText(cause: any) {
   const key = cause?.data?.statusMessage || cause?.statusMessage || cause?.message;
   const known: Record<string, string> = {
     refinement_already_active: say('Für diese Aufgabe läuft bereits eine KI-Ausarbeitung.', 'An AI refinement is already running for this task.'),
-    visual_refinement_requires_idle_task: say('Der Showroom-Entwurf kann starten, sobald die laufende Aufgabenbearbeitung beendet ist.', 'The Showroom draft can start after the current task run finishes.'),
+    task_locked_after_agent_start: say('Für einen Showroom-Entwurf muss der Aufgaben-Agent im Leerlauf sein.', 'The task agent must be idle to start a Showroom draft.'),
+    showroom_brief_required: say('Gib einen Auftrag für den Entwurf ein.', 'Enter a brief for this draft.'),
     showroom_viewport_required: say('Wähle Desktop oder Mobil aus.', 'Select desktop or mobile.'),
     showroom_category_missing: say('Dieser Ordner existiert nicht mehr. Bitte aktualisieren.', 'This folder no longer exists. Refresh and try again.'),
     showroom_view_missing: say('Diese Ansicht existiert nicht mehr. Bitte aktualisieren.', 'This view no longer exists. Refresh and try again.'),
@@ -87,7 +90,7 @@ async function act(action: () => Promise<void>, message = '') {
 }
 
 function openCreate(prefill = false) {
-  if (prefill && !brief.value.trim()) brief.value = say('Überarbeite die bestehenden Ansichten anhand des offenen Feedbacks.', 'Improve the existing views using the open feedback.');
+  if (prefill && !taskBrief && !brief.value.trim()) brief.value = say('Überarbeite die bestehenden Ansichten anhand des offenen Feedbacks.', 'Improve the existing views using the open feedback.');
   panel.value = 'create';
   notice.value = '';
 }
@@ -231,13 +234,13 @@ watch(() => props.taskId, () => { loading.value = true; data.value = null; void 
           <div><h3 class="text-sm font-semibold text-zinc-950 dark:text-white">{{ say('Mit KI im Showroom entwerfen', 'Design with AI in Showroom') }}</h3><p class="mt-1 text-xs text-zinc-500 dark:text-zinc-400">{{ say('Ordner und Ansichten werden automatisch passend zum Auftrag angelegt.', 'Folder and views are created automatically from the task.') }}</p></div>
           <button type="button" class="rounded-lg p-1.5 text-zinc-500 hover:bg-zinc-200 dark:hover:bg-zinc-800" :aria-label="say('Schließen', 'Close')" @click="panel = null"><UIcon name="i-lucide-x" /></button>
         </div>
-        <label class="mt-4 block"><span class="text-sm font-medium text-zinc-800 dark:text-zinc-200">{{ say('Was soll sichtbar und ausprobierbar werden?', 'What should be visible and testable?') }}</span><textarea v-model="brief" rows="5" maxlength="20000" required class="mt-2 w-full rounded-xl border border-zinc-300 bg-white px-3.5 py-3 text-sm text-zinc-900 outline-none transition focus:border-teal-500 focus:ring-2 focus:ring-teal-500/20 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100" :placeholder="say('Beschreibe Ziel, Nutzerablauf und wichtige Inhalte …', 'Describe the goal, user flow, and important content …')" /></label>
+        <label class="mt-4 block"><span class="text-sm font-medium text-zinc-800 dark:text-zinc-200">{{ say('Was soll sichtbar und ausprobierbar werden?', 'What should be visible and testable?') }}</span><textarea v-model="brief" rows="5" :maxlength="MAX_TASK_SHOWROOM_BRIEF_LENGTH" :required="!taskBrief" class="mt-2 w-full rounded-xl border border-zinc-300 bg-white px-3.5 py-3 text-sm text-zinc-900 outline-none transition focus:border-teal-500 focus:ring-2 focus:ring-teal-500/20 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100" :placeholder="taskBrief ? say('Die vollständige Aufgabenbeschreibung wird verwendet. Ergänzungen sind optional.', 'The full task description is used. Additional instructions are optional.') : say('Beschreibe Ziel, Nutzerablauf und wichtige Inhalte …', 'Describe the goal, user flow, and important content …')" /></label>
         <div class="mt-4 flex flex-wrap gap-4 text-sm text-zinc-700 dark:text-zinc-300">
           <label class="inline-flex items-center gap-2"><input v-model="desktop" type="checkbox" class="size-4 accent-teal-700">Desktop</label>
           <label class="inline-flex items-center gap-2"><input v-model="mobile" type="checkbox" class="size-4 accent-teal-700">{{ say('Mobil', 'Mobile') }}</label>
           <label class="inline-flex items-center gap-2"><input v-model="states" type="checkbox" class="size-4 accent-teal-700">{{ say('Sonderzustände', 'Special states') }}</label>
         </div>
-        <div class="mt-5 flex justify-end"><UButton type="submit" size="lg" icon="i-lucide-sparkles" class="!bg-teal-700 !text-white hover:!bg-teal-800" :loading="busy" :disabled="!brief.trim() || (!desktop && !mobile)" :label="say('Entwurf starten', 'Start draft')" /></div>
+        <div class="mt-5 flex justify-end"><UButton type="submit" size="lg" icon="i-lucide-sparkles" class="!bg-teal-700 !text-white hover:!bg-teal-800" :loading="busy" :disabled="(!brief.trim() && !taskBrief) || (!desktop && !mobile)" :label="say('Entwurf starten', 'Start draft')" /></div>
       </form>
 
       <div v-else-if="panel === 'link'" class="mt-5 rounded-2xl bg-zinc-50 p-4 ring-1 ring-zinc-200 sm:p-5 dark:bg-zinc-900/60 dark:ring-zinc-800">

@@ -23,7 +23,10 @@ test('persists the target, throttles probes and resumes immediately after succes
   const { db, schema } = database;
   const admin = db.select().from(schema.users).get()!;
   const project = await kanban.createProject({ name: 'Wait observer', key: 'WAIT', folderPath: path.join(root, 'repo') }, admin);
-  const task = await kanban.createTask(project.id, { title: 'Await TEST', agentEnabled: true }, admin);
+  const columns = kanban.getBoard(project.id, admin).columns;
+  const inProgress = columns.find(column => column.key === 'in_progress')!;
+  const backlog = columns.find(column => column.key === 'backlog')!;
+  const task = await kanban.createTask(project.id, { title: 'Await TEST', columnId: inProgress.id, agentEnabled: true }, admin);
   const now = new Date().toISOString();
   const target = { kind: 'deployment', workflow: 'cd-test.yml', commit: 'a'.repeat(40), branch: 'master', pullRequest: 1, createdAt: now };
   db.update(schema.tasks).set({ agentStatus: 'waiting_external' }).where(eq(schema.tasks.id, task.id)).run();
@@ -47,4 +50,16 @@ test('persists the target, throttles probes and resumes immediately after succes
   expect(activity).toHaveLength(1);
   await restarted.wakeDueExternalWaits();
   expect(db.select().from(schema.activity).where(eq(schema.activity.action, 'agent_wait_resumed')).all()).toHaveLength(1);
+
+  // Moving back to Backlog during the probe must leave the task available for a Showroom draft.
+  db.update(schema.tasks).set({ agentStatus: 'waiting_external' }).where(eq(schema.tasks.id, task.id)).run();
+  probe.mockImplementationOnce(async () => {
+    await kanban.updateTask(task.id, { columnId: backlog.id }, admin);
+    return { status: 'success', runId: 43 };
+  });
+  await new dispatcher.LocalTaskDispatcher(probe).wakeDueExternalWaits();
+  expect(db.select().from(schema.tasks).where(eq(schema.tasks.id, task.id)).get())
+    .toMatchObject({ columnId: backlog.id, agentStatus: 'idle', agentEnabled: true });
+  expect(JSON.parse(db.select().from(schema.taskAgentRuns).where(eq(schema.taskAgentRuns.id, 'wait-run')).get()!.waitResult!))
+    .toMatchObject({ status: 'success', runId: 43 });
 });

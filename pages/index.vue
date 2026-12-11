@@ -2049,7 +2049,8 @@ const handleTaskTabKeydown = async (event: KeyboardEvent, currentKey: TaskTab) =
   document.getElementById(`task-tab-${nextTab.key}`)?.focus();
 };
 const latestAgentUpdate = computed(() => latestAgentTimelineUpdate(selectedTaskDetail.value?.events ?? []));
-const waitingAgentRun = computed(() => selectedTaskDetail.value?.agentRun?.status === 'waiting_external'
+const waitingAgentRun = computed(() => selectedTaskDetail.value?.task.agentStatus === 'waiting_external'
+  && selectedTaskDetail.value.agentRun?.status === 'waiting_external'
   ? selectedTaskDetail.value.agentRun
   : null);
 const taskAttachments = computed(() => editingTask.value?.attachments ?? []);
