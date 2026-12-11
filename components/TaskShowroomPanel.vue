@@ -1,6 +1,5 @@
 <script setup lang="ts">
-import { MAX_TASK_SHOWROOM_BRIEF_LENGTH } from '../shared/showroom';
-import type { ShowroomFeedback, ShowroomLibrary, ShowroomView, TaskShowroomData, TaskShowroomLink } from '../shared/showroom';
+import { MAX_TASK_SHOWROOM_BRIEF_LENGTH, type ShowroomFeedback, type ShowroomLibrary, type ShowroomView, type TaskShowroomData, type TaskShowroomLink } from '~/shared/showroom';
 
 const props = defineProps<{ taskId: string; locale: 'de' | 'en'; initialBrief?: string }>();
 const say = (german: string, english: string) => props.locale === 'de' ? german : english;
